@@ -47,14 +47,25 @@ python main.py -d -i 60    # 每 60 秒检测一次
 编译后的 exe **不含任何凭证**，分发安全：
 
 ```
-yitwifi.exe         # 发给同学的 exe
-.env                # 同学自己创建，放 exe 同目录
-.env.example        # 模板（exe 已内置）
+yitwifi/                  # 整个文件夹发给同学（不是单个 exe）
+├── yitwifi.exe
+├── 其他_pyinstaller生成文件
+└── .env                   # 同学自己创建
 ```
 
-1. 运行 `python build.py` 编译 exe
-2. 将 `dist/yitwifi.exe` 发给同学
-3. 同学在同目录下创建自己的 `.env` 即可使用
+1. 运行 `python build.py`，产物在 `dist/yitwifi/`
+2. 将**整个 `yitwifi` 文件夹**打包发给同学
+3. 同学在文件夹内创建自己的 `.env` 即可使用
+
+### 关于杀软误报
+
+`python build.py` 使用 **单目录模式**（`--onedir`）而非单文件模式，大幅降低杀软误报的概率。
+
+PyInstaller 打包的 exe 被报毒是**行业通用问题**（你自己搜 "PyInstaller false positive"），原因：
+- 无数字签名证书（个人开发者买不起）
+- 免杀特征库中不包含 PyInstaller 特征
+
+如果仍然被拦截，请在杀软中添加 `yitwifi` 文件夹为**排除项**。本程序只发 HTTP 请求，不读写注册表、不注入进程、不上传文件。
 
 ## 凭证优先级
 
@@ -74,11 +85,12 @@ YIT_GATEWAY=你的网关IP
 
 ```
 ├── yit/
+│   ├── cli.py        # CLI 入口与日志初始化
 │   ├── config.py     # 网关/凭证/URL 动态获取
-│   ├── network.py    # 本机IP + 连通性检测
+│   ├── network.py    # 本机 IP + 连通性检测
 │   ├── login.py      # 登录 + seed 文件
 │   └── daemon.py     # 守护模式
-├── main.py           # CLI 入口
+├── main.py           # 兼容入口（转发到 yit.cli.main）
 ├── build.py          # 编译脚本
 └── .env.example      # 凭证模板
 ```
