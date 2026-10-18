@@ -6,15 +6,14 @@
 import socket
 
 
-def get_local_ip():
-    """通过 UDP 连接公网 DNS 获取本机局域网 IP"""
+def get_local_ip(gateway="10.10.10.5"):
+    """通过 UDP 连接校园网关获取本机局域网 IP（网关始终可达，无需先登录）"""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
+            s.connect((gateway, 80))
             return s.getsockname()[0]
     except Exception:
-        # 兜底：返回校园网常见网段 IP
-        return "172.26.129.57"
+        return ""
 
 
 def check_connectivity(host="8.8.8.8", port=80, timeout=3):

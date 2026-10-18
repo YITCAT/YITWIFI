@@ -13,7 +13,6 @@ DIST = ROOT / "dist"
 BUILD = ROOT / "build"
 SPEC = ROOT / "main.spec"
 
-# Windows 用 ; 分隔，Linux/Mac 用 :
 _SEP = ";" if sys.platform == "win32" else ":"
 
 
@@ -29,37 +28,30 @@ def clean():
 
 
 def build():
-    """使用 PyInstaller 编译为单文件 exe（全量打包）"""
+    """使用 PyInstaller 编译为单文件 exe
 
-    # 定位 pyinstaller
+    注意：不会嵌入 .env（避免泄露凭证），只嵌入 .env.example 作为模板。
+    使用者请将 .env 放在 exe 同目录下。
+    """
+
     pyi = shutil.which("pyinstaller") or sys.executable.replace(
         "python.exe", "Scripts\\pyinstaller.exe"
     )
 
-    # --add-data 清单：打包时一并嵌入的资源文件
-    data_files = [
-        f".env{_SEP}.",             # 凭证（自带默认值）
-        f".env.example{_SEP}.",     # 凭证模板
-    ]
-
     cmd = [
         pyi,
-        "--onefile",                          # 打包为单个 exe
-        "--console",                          # 控制台模式
-        "--name", "yitwifi",                  # 输出文件名
-        "--icon", str(ROOT / "ico.ico"),      # exe 图标
-        "--hidden-import", "yit",             # 确保 yit 包完整打入
+        "--onefile",
+        "--console",
+        "--name", "yitwifi",
+        "--icon", str(ROOT / "ico.ico"),
+        "--add-data", f".env.example{_SEP}.",        # 仅嵌入模板，不含密码
+        "--hidden-import", "yit",
         "--hidden-import", "yit.config",
         "--hidden-import", "yit.network",
         "--hidden-import", "yit.login",
         "--hidden-import", "yit.daemon",
+        str(ROOT / "main.py"),
     ]
-
-    # 拼接 --add-data 参数
-    for df in data_files:
-        cmd += ["--add-data", df]
-
-    cmd.append(str(ROOT / "main.py"))
 
     print("[*] 正在全量编译...")
     result = run(cmd, cwd=str(ROOT))
@@ -67,6 +59,7 @@ def build():
         exe = DIST / "yitwifi.exe"
         if exe.exists():
             print(f"[✓] 编译成功 → {exe}")
+            print("[!] 使用时请将 .env 和 yitwifi.exe 放在同一目录")
         else:
             print("[✓] 编译完成")
     else:

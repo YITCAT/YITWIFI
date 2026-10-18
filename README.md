@@ -2,14 +2,14 @@
 
 > 开源社 (Kaiyuanshe) 开发
 
-YIT 校园网 (Dr.COM) 自动登录工具 —— 多进程 + 自动重试 + 守护模式。
+YIT 校园网 (Dr.COM) 自动登录工具 —— 可移植、零配置分发。
 
 ## 快速开始
 
 ```bash
-# 1. 创建 .env 写入账号密码
-echo USERNAME=你的学号 > .env
-echo PASSWORD=你的密码 >> .env
+# 1. 复制 .env.example 并填入学号密码
+cp .env.example .env
+# 编辑 .env 填入你的账号密码
 
 # 2. 登录
 python main.py
@@ -42,27 +42,48 @@ python main.py -d
 python main.py -d -i 60    # 每 60 秒检测一次
 ```
 
+## 分发给他人
+
+编译后的 exe **不含任何凭证**，分发安全：
+
+```
+yitwifi.exe         # 发给同学的 exe
+.env                # 同学自己创建，放 exe 同目录
+.env.example        # 模板（exe 已内置）
+```
+
+1. 运行 `python build.py` 编译 exe
+2. 将 `dist/yitwifi.exe` 发给同学
+3. 同学在同目录下创建自己的 `.env` 即可使用
+
 ## 凭证优先级
 
-命令行参数 `-u/-p` > 环境变量 `YIT_USERNAME/YIT_PASSWORD` > `.env` 文件 > 手动输入
+命令行 `-u/-p` > 环境变量 `YIT_USERNAME/YIT_PASSWORD` > exe 同目录 `.env` > 手动输入
+
+## 自定义网关
+
+如果你的学校使用不同的 Dr.COM 网关，在 `.env` 中设置：
+
+```env
+YIT_GATEWAY=你的网关IP
+```
+
+默认 `10.10.10.5`（YIT 校园网）。
 
 ## 项目结构
 
 ```
-YITWIFI/
-├── yit/                  # 核心模块
-│   ├── __init__.py       # 公共 API
-│   ├── config.py         # 常量 + 凭证加载
-│   ├── network.py        # IP / 连通性检测
-│   ├── login.py          # 登录 + seed 文件处理
-│   └── daemon.py         # 守护模式循环
-├── main.py               # CLI 入口
-├── build.py              # 编译脚本
-├── .env.example          # 凭证模板（不入库）
-└── .gitignore
+├── yit/
+│   ├── config.py     # 网关/凭证/URL 动态获取
+│   ├── network.py    # 本机IP + 连通性检测
+│   ├── login.py      # 登录 + seed 文件
+│   └── daemon.py     # 守护模式
+├── main.py           # CLI 入口
+├── build.py          # 编译脚本
+└── .env.example      # 凭证模板
 ```
 
-## 编译为 exe
+## 编译
 
 ```bash
 python build.py          # 输出 dist/yitwifi.exe
@@ -71,11 +92,11 @@ python build.py --clean  # 仅清理构建产物
 
 ## 工作原理
 
-1. 获取登录页面，提取动态校验参数（rcn、program_index 等）
-2. 子进程发起登录请求，主进程展示等待动画
-3. 解析 JSONP 响应，识别成功/失败
-4. 失败时自动重试（最多 3 次），匹配错误消息
-5. 校园网下发 seed 文件时自动保存至 `~/.yitwifi/seed`
+1. 访问登录页面，提取动态校验参数
+2. 子进程/线程发起登录，主进程展示等待动画
+3. 解析 JSONP 响应，自动翻译错误消息
+4. 守护模式下无限重试，断线自动重连
+5. 校园网下发 seed 文件时保存至 `~/.yitwifi/seed`
 
 ## 依赖
 

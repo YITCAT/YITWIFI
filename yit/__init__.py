@@ -5,5 +5,5 @@
 
 from .login import login
 from .daemon import daemon_loop
-from .config import load_credentials
+from .config import load_credentials, get_gateway
 from .network import get_local_ip, check_connectivity

@@ -1,4 +1,4 @@
-"""登录逻辑：获取动态参数 → 登录 → 接收 seed 文件（多进程）
+"""登录逻辑：获取动态参数 → 登录 → 接收 seed 文件（多线程）
 
 开源社 (Kaiyuanshe) 开发
 """
@@ -7,44 +7,54 @@ import re
 import json
 import time
 import logging
-import requests
+import threading
+from queue import Queue
 from pathlib import Path
-from multiprocessing import Process, Queue
 
-from .config import BASE_URL, LOGIN_PAGE, LOGIN_API, HEADERS
+import requests
+
+from .config import get_login_page_url, get_login_api_url, get_logout_url, get_headers, get_gateway
 from .network import get_local_ip
 
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# 内部工具
+# ---------------------------------------------------------------------------
 
 def _fetch_dynamic_params(session):
-    """访问登录页面，正则提取隐藏的校验字段"""
-    resp = session.get(LOGIN_PAGE, headers=HEADERS, timeout=10)
+    """访问登录页面，正则提取隐藏的校验字段（此版本 Dr.COM 可能不需要，静默失败）"""
+    url = get_login_page_url()
+    resp = session.get(url, headers=get_headers(), timeout=10)
     resp.encoding = "utf-8"
-    html = resp.text
-
     params = {}
     keys = ["rcn", "program_index", "page_index", "jsVersion", "v", "v4ip"]
     for key in keys:
-        m = re.search(rf'name="{key}"\s+value="([^"]*)"', html, re.IGNORECASE)
+        m = re.search(rf'''name=["']{key}["'].*?value=["']([^"']*)["']''', resp.text, re.IGNORECASE)
+        if not m:
+            m = re.search(rf'''value=["']([^"']*)["'].*?name=["']{key}["']''', resp.text, re.IGNORECASE)
         if m:
             params[key] = m.group(1)
+    if params:
+        logger.debug("动态参数: %s", params)
+    else:
+        logger.debug("动态参数: 未提取（此版本可能不需要）")
     return params
 
 
 def _build_login_params(username, password, dynamic, local_ip):
-    """组装 Dr.COM 登录所需的所有参数"""
+    """组装 Dr.COM 登录参数"""
     return {
-        "callback": "dr1005",         # JSONP 回调函数名
-        "DDDDD": username,            # 账号
-        "upass": password,            # 密码
-        "0MKKey": "123456",           # 固定校验键
+        "callback": "dr1005",
+        "DDDDD": username,
+        "upass": password,
+        "0MKKey": "123456",
         "R1": "0", "R2": "", "R3": "0", "R6": "0",
         "para": "00",
-        "v4ip": dynamic.get("v4ip", local_ip),   # 本机 IPv4
-        "v6ip": "",                               # 本机 IPv6（留空）
-        "captcha": "",                            # 验证码（无需）
-        "terminal_type": "1",                     # 终端类型：PC
+        "v4ip": local_ip or dynamic.get("v4ip", ""),
+        "v6ip": "",
+        "captcha": "",
+        "terminal_type": "1",
         "lang": "zh-cn",
         "login_t": "0",
         "js_status": "0",
@@ -68,7 +78,7 @@ def _save_seed_file(content):
 
 
 def _parse_jsonp(body):
-    """解析 JSONP 响应，剥离 dr1005() 包装 → 提取内层 JSON"""
+    """解析 JSONP：剥离 dr1005() 包装 → 内层 JSON"""
     body = body.strip()
     if body.startswith("dr1005(") and body.endswith(")"):
         body = body[7:-1]
@@ -78,10 +88,9 @@ def _parse_jsonp(body):
         return None
 
 
-# Dr.COM 错误码 → 中文消息映射
 _MSG_MAP = {
     "0": "",
-    "1": "认证服务器繁忙，请稍后重试",
+    "1": "服务器繁忙",
     "2": "账号或密码错误",
     "3": "账号已欠费或停机",
     "4": "账号已在其他地方登录",
@@ -89,109 +98,112 @@ _MSG_MAP = {
 }
 
 
+def _parse_error(data):
+    """从 Dr.COM 响应中提取人类可读的错误原因"""
+    if data is None:
+        return "无法解析服务器响应"
+    msga = str(data.get("msga", "")).strip()
+    if msga:
+        return msga
+    code = str(data.get("msg", ""))
+    return _MSG_MAP.get(code, f"未知错误 (msg={code})")
+
+# ---------------------------------------------------------------------------
+# 登录线程
+# ---------------------------------------------------------------------------
+
+def _try_logout(username, password, session):
+    """尝试登出旧的会话（静默，失败不影响后续登录）"""
+    try:
+        params = {
+            "callback": "dr1004",
+            "DDDDD": username,
+            "upass": password,
+            "0MKKey": "123456",
+        }
+        resp = session.get(get_logout_url(), params=params, headers=get_headers(), timeout=5)
+        logger.debug("登出响应: %s", resp.text[:200])
+    except Exception:
+        pass
+
+
 def _do_login(username, password, result: Queue):
-    """子进程：获取动态参数 → 发起登录 → 解析响应 → 保存 seed 文件"""
+    """在线程中执行登录（I/O 密集，线程即可）"""
     try:
         session = requests.Session()
-        session.headers.update(HEADERS)
+        session.headers.update(get_headers())
 
-        # 第 1 步：获取登录页面中的动态校验参数
+        # 1. 先登出旧会话（设备切换场景：挤掉另一台已登录的设备）
+        _try_logout(username, password, session)
+
+        # 3. 获取动态参数
         dynamic = _fetch_dynamic_params(session)
 
-        # 第 2 步：组装参数并请求登录接口
-        login_params = _build_login_params(username, password, dynamic, get_local_ip())
-        resp = session.get(LOGIN_API, params=login_params, headers=HEADERS, timeout=15)
+        # 4. 短暂等待，避免 Dr.COM 因请求过快而拒绝
+        time.sleep(1)
 
+        # 5. 组装参数并请求登录
+        gateway = get_gateway()
+        local_ip = get_local_ip(gateway)
+        logger.debug("本机 IP: %s, 网关: %s", local_ip, gateway)
+        login_params = _build_login_params(username, password, dynamic, local_ip)
+
+        resp = session.get(get_login_api_url(), params=login_params, headers=get_headers(), timeout=15)
         content_type = resp.headers.get("content-type", "")
 
-        # 校园网下发了 seed 文件（非 JSON 文本）
+        # 6. seed 文件
         if "octet-stream" in content_type or "attachment" in content_type:
-            seed_path = _save_seed_file(resp.content)
-            result.put(("seed", str(seed_path)))
+            result.put(("seed", str(_save_seed_file(resp.content))))
             return
 
-        # 第 3 步：解析 JSONP 响应，判断登录结果
+        # 7. 解析 JSONP
         resp.encoding = "utf-8"
         body = resp.text
+        logger.debug("服务器响应: %s", body[:500])
 
         data = _parse_jsonp(body)
         if data is not None:
-            # result=1 表示登录成功
             if data.get("result") == 1:
                 result.put(("ok", ""))
-                return
-            # result=0 表示失败，翻译 msg 错误码
-            msg_code = str(data.get("msg", ""))
-            msg = _MSG_MAP.get(msg_code, f"未知错误 (msg={msg_code})")
-            result.put(("fail", msg))
+            else:
+                result.put(("fail", _parse_error(data)))
             return
 
-        # 兜底：非标准 JSONP 格式的字符串匹配
         if '"error":"ok"' in body or '"result":1' in body:
-            result.put(("ok", body[:200]))
+            result.put(("ok", ""))
             return
 
         m = re.search(r'"error"\s*:\s*"?([^",}]+)"?', body)
-        msg = m.group(1) if m else body[:200]
-        result.put(("fail", msg))
+        result.put(("fail", m.group(1) if m else body[:200]))
 
     except KeyboardInterrupt:
-        result.put(("cancel", "用户取消"))
+        result.put(("cancel", ""))
     except requests.ConnectionError:
         result.put(("error", "无法连接认证服务器，请确认已接入校园网"))
     except Exception as e:
         result.put(("error", str(e)))
 
+# ---------------------------------------------------------------------------
+# 公开接口
+# ---------------------------------------------------------------------------
 
-def login(username, password, retries=3):
-    """登录入口（多进程 + 自动重试）
+def login(username, password):
+    """单次登录，返回 (success: bool, message: str)"""
+    q = Queue()
+    t = threading.Thread(target=_do_login, args=(username, password, q), daemon=True)
+    t.start()
 
-    主进程负责展示等待动画，子进程执行实际登录逻辑。
-    失败时最多重试 retries 次，每次间隔 2 秒。
-    """
-    print("=" * 44)
-    print("   YIT 校园网自动登录 —— 开源社")
-    print("=" * 44)
+    dots = 0
+    while t.is_alive():
+        time.sleep(0.4)
+        dots += 1
+        print(f"\r  等待校园网下发文件 {'.' * (dots % 4):<4}", end="", flush=True)
 
-    for attempt in range(1, retries + 1):
-        if attempt > 1:
-            print(f"\n  第 {attempt} 次重试...")
-            time.sleep(2)           # 重试前等待 2 秒，避免频繁请求
+    t.join()
+    print()
 
-        # 启动子进程执行登录
-        q = Queue()
-        p = Process(target=_do_login, args=(username, password, q))
-        p.start()
+    if q.empty():
+        return False, "登录线程异常退出"
 
-        # 主进程展示等待动画
-        dots = 0
-        while p.is_alive():
-            time.sleep(0.4)
-            dots += 1
-            print(f"\r  等待校园网下发文件 {'.' * (dots % 4):<4}", end="", flush=True)
-
-        p.join()
-        print()
-
-        if q.empty():
-            print("  [✗] 登录进程异常退出")
-            continue
-
-        status, info = q.get()
-
-        if status == "ok":
-            print("  [✓] 登录成功!")
-            return True
-        elif status == "seed":
-            print(f"  [✓] 登录成功! seed 文件 → {info}")
-            return True
-        elif status == "cancel":
-            print("  [!] 已取消")
-            return False
-        elif status == "fail":
-            print(f"  [✗] {info}")
-        else:
-            print(f"  [✗] {info}")
-
-    print(f"\n  [!] 已重试 {retries} 次，全部失败")
-    return False
+    status, info = q.get()
+    return status in ("ok", "seed"), info
