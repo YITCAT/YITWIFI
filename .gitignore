@@ -29,4 +29,11 @@ Thumbs.db
 
 # 日志（可能含密码）
 *.log
-*.txt
+
+# 测试与工具缓存
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 工作区内部记录
+.workbuddy/

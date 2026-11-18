@@ -1,19 +1,20 @@
-"""
-Dr.COM 认证登录 —— 动态参数提取、JSONP 解析、seed 文件保存
+"""Dr.COM 认证客户端。
 
-开源社
+公开 API 只有 :func:`login`，内部按「解析 → 组装 → 请求 → 落盘」分层，
+便于独立测试；默认按 Dr.COM 网关要求使用 GET 传参，POST 为可选模式。
+网络层基于标准库 urllib，不依赖第三方库。
 """
+
+from __future__ import annotations
 
 import json
 import logging
+import os
 import re
-import threading
 import time
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
-from queue import Queue
-
-import requests
 
 from .config import (
     get_gateway,
@@ -22,27 +23,54 @@ from .config import (
     get_login_page_url,
     get_logout_url,
 )
+from .http import Session
 from .network import get_local_ip
 
 logger = logging.getLogger(__name__)
 
-_SEED_DIR = Path.home() / ".yitwifi"
-_LOG_FILE = _SEED_DIR / "login.log"
+SEED_DIR = Path.home() / ".yitwifi"
+LOG_FILE = SEED_DIR / "login.log"
+SEED_FILE = SEED_DIR / "seed"
 
-_DRCOM_ERROR_MAP: dict[str, str] = {
+DRCOM_ERRORS = {
     "0": "正常",
     "1": "服务器繁忙",
     "2": "账号或密码错误",
     "3": "账号已欠费或停机",
     "4": "账号已在其他地方登录",
     "5": "账号不存在",
+    "inuse": "账号已在其他地方登录",
 }
 
-_FORM_KEYS = ("rcn", "program_index", "page_index", "jsVersion", "v", "v4ip")
+FORM_KEYS = ("rcn", "program_index", "page_index", "jsVersion", "v", "v4ip")
+_FORM_KEY_LOOKUP = {key.lower(): key for key in FORM_KEYS}
 
-# ---------------------------------------------------------------------------
-# 登录事件日志
-# ---------------------------------------------------------------------------
+_TAG_RE = re.compile(r"<(?:input|hidden)\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_ATTR_RE = re.compile(
+    r"""([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+    re.DOTALL,
+)
+_JSONP_RE = re.compile(r"^[A-Za-z_$][\w.$]*\s*\((.*)\)\s*$", re.DOTALL)
+_MAX_SEED_BYTES = 1024 * 1024
+
+
+def _use_post() -> bool:
+    """显式开关：网关支持 POST 时才启用，默认沿用 Dr.COM 的 GET 协议。"""
+    return os.environ.get("YIT_POST_LOGIN", "").strip() == "1"
+
+
+def _redact(text: str, password: str) -> str:
+    """移除日志文本中可能出现的凭证。"""
+    cleaned = text
+    if password:
+        cleaned = cleaned.replace(password, "***")
+    return re.sub(r"(?i)(upass=)[^&\s]+", r"\1***", cleaned)
+
+
+def _mask_username(username: str) -> str:
+    if len(username) <= 4:
+        return username[:1] + "*" * max(0, len(username) - 1)
+    return username[:2] + "*" * (len(username) - 4) + username[-2:]
 
 
 def _write_login_log(
@@ -53,72 +81,44 @@ def _write_login_log(
     status: str,
     detail: str,
     duration: float,
+    password: str = "",
 ) -> None:
-    """将登录事件写入 ~/.yitwifi/login.log。
-
-    每条记录包含时间戳、用户名（脱敏）、IP、网关、结果与耗时。
-    日志不会记录明文密码。
-    """
-    _SEED_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    masked_user = _mask_username(username)
-    outcome = "SUCCESS" if success else "FAILURE"
-
-    entry = (
-        f"[{timestamp}] {outcome} "
-        f"user={masked_user} "
-        f"ip={local_ip} "
-        f"gateway={gateway} "
-        f"status={status} "
-        f"detail='{detail}' "
-        f"elapsed={duration:.2f}s\n"
-    )
-
+    """写入登录事件；凭证一律脱敏，不落明文。"""
     try:
-        with open(_LOG_FILE, "a", encoding="utf-8") as fh:
-            fh.write(entry)
+        SEED_DIR.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        outcome = "SUCCESS" if success else "FAILURE"
+        safe_detail = _redact(detail, password).replace("\n", " ")
+        entry = (
+            f"[{timestamp}] {outcome} user={_mask_username(username)} "
+            f"ip={local_ip} gateway={gateway} status={status} "
+            f"detail='{safe_detail}' elapsed={duration:.2f}s\n"
+        )
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(entry)
     except OSError:
-        logger.warning("无法写入登录日志: %s", _LOG_FILE)
-
-
-def _mask_username(username: str) -> str:
-    """对用户名脱敏：保留首尾各 2 位，中间用 * 替换。"""
-    if len(username) <= 4:
-        return username[0] + "*" * (len(username) - 1)
-    return username[:2] + "*" * (len(username) - 4) + username[-2:]
-
-
-# ---------------------------------------------------------------------------
-# 登录参数提取与组装
-# ---------------------------------------------------------------------------
+        logger.warning("无法写入登录日志: %s", LOG_FILE)
 
 
 def _extract_form_params(html: str) -> dict[str, str]:
-    """从登录页面 HTML 中正则提取隐藏表单字段。"""
+    """逐标签解析 input/hidden 属性，兼容属性顺序、大小写与换行。"""
     params: dict[str, str] = {}
-    for key in _FORM_KEYS:
-        pattern = (
-            rf'''name=["\x27]{key}["\x27].*?value=["\x27]([^"\x27]*)["\x27]'''
-        )
-        match = re.search(pattern, html, re.IGNORECASE)
-        if not match:
-            match = re.search(pattern.replace("name", "value").replace("value", "name"), html, re.IGNORECASE)
-        if match:
-            params[key] = match.group(1)
+    for tag in _TAG_RE.findall(html):
+        attrs: dict[str, str] = {}
+        for match in _ATTR_RE.finditer(tag):
+            attrs[match.group(1).lower()] = match.group(2) or match.group(3) or ""
+        raw_key = attrs.get("name", "").lower()
+        key = _FORM_KEY_LOOKUP.get(raw_key)
+        if key and key not in params:
+            params[key] = attrs.get("value", "")
     return params
 
 
-def _fetch_dynamic_params(session: requests.Session) -> dict[str, str]:
-    """请求登录页面，提取 Dr.COM 隐藏校验字段。"""
-    url = get_login_page_url()
-    resp = session.get(url, headers=get_headers(), timeout=10)
-    resp.encoding = "utf-8"
-
-    params = _extract_form_params(resp.text)
-    if params:
-        logger.debug("动态参数: %s", params)
-    else:
-        logger.debug("动态参数: 未提取（当前版本可能不需要）")
+def _fetch_dynamic_params(session: Session) -> dict[str, str]:
+    response = session.get(get_login_page_url(), headers=get_headers(), timeout=10)
+    response.encoding = "utf-8"
+    params = _extract_form_params(response.text)
+    logger.debug("动态参数: %s", params or "未提取")
     return params
 
 
@@ -128,7 +128,6 @@ def _build_login_payload(
     dynamic: dict[str, str],
     local_ip: str,
 ) -> dict[str, str]:
-    """组装 Dr.COM 登录请求体。"""
     return {
         "callback": "dr1005",
         "DDDDD": username,
@@ -156,186 +155,127 @@ def _build_login_payload(
     }
 
 
-# ---------------------------------------------------------------------------
-# 响应解析与 seed 文件
-# ---------------------------------------------------------------------------
-
-
-def _save_seed_file(content: bytes) -> Path:
-    """将认证服务器下发的 seed 文件持久化到 ~/.yitwifi/seed。"""
-    _SEED_DIR.mkdir(parents=True, exist_ok=True)
-    seed_path = _SEED_DIR / "seed"
-    seed_path.write_bytes(content)
-    return seed_path
-
-
 def _parse_jsonp(body: str) -> dict | None:
-    """解析 dr1005() 包装的 JSONP 响应为 dict。"""
-    body = body.strip()
-    if body.startswith("dr1005(") and body.endswith(")"):
-        body = body[7:-1]
+    text = body.strip().rstrip(";").strip()
+    match = _JSONP_RE.match(text)
+    if match:
+        text = match.group(1)
     try:
-        return json.loads(body)
-    except json.JSONDecodeError:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
         return None
+    return data if isinstance(data, dict) else None
 
 
-def _resolve_error(data: dict | None) -> str:
-    """从 Dr.COM 响应中提取人类可读的错误信息。"""
-    if data is None:
-        return "无法解析服务器响应，请重试"
-
-    msga = str(data.get("msga", "")).strip()
-    if msga:
-        return msga
-
-    code = str(data.get("msg", ""))
-    return _DRCOM_ERROR_MAP.get(code, f"未知错误 (code={code})")
+def _resolve_error(data: dict) -> str:
+    message = str(data.get("msga") or "").strip()
+    if message:
+        return message
+    code = str(data.get("msg") or data.get("error") or "").strip()
+    return DRCOM_ERRORS.get(code, f"未知错误 (code={code})" if code else "登录失败")
 
 
 def _parse_login_response(body: str) -> tuple[str, str]:
-    """解析登录响应，返回 (status, detail)。
+    """返回 (ok|fail, detail)。"""
+    if not body or not body.strip():
+        return "fail", "服务器返回空响应"
 
-    status 取值：ok | seed | fail | unknown
-    """
-    if not body:
-        return ("fail", "服务器返回空响应")
-
-    logger.debug("服务器响应: %s", body[:500])
+    if body.lstrip().lower().startswith(("<!doctype", "<html")):
+        return "fail", "网关返回了网页而非认证结果，请确认登录方式是否兼容"
 
     data = _parse_jsonp(body)
     if data is not None:
-        if data.get("result") == 1:
-            return ("ok", "")
-        return ("fail", _resolve_error(data))
+        result = data.get("result")
+        if result in (1, "1", True):
+            return "ok", ""
+        error = str(data.get("error") or "").strip().lower()
+        if error in ("ok", "0"):
+            return "ok", ""
+        if data.get("clientip") and error in ("", "ok"):
+            return "ok", ""
+        return "fail", _resolve_error(data)
 
-    if '"error":"ok"' in body or '"result":1' in body:
-        return ("ok", "")
-
-    match = re.search(r'"error"\s*:\s*"?([^",}]+)"?', body)
-    return ("fail", match.group(1) if match else body[:200])
-
-
-# ---------------------------------------------------------------------------
-# 登录线程
-# ---------------------------------------------------------------------------
+    compact = body.replace(" ", "")
+    if '"error":"ok"' in compact or '"result":1' in compact or '"result":"1"' in compact:
+        return "ok", ""
+    match = re.search(r'"error"\s*:\s*"([^"]+)"', body)
+    return "fail", match.group(1) if match else _redact(body[:200], "")
 
 
-def _perform_logout(
-    username: str, password: str, session: requests.Session
-) -> None:
-    """静默登出已有会话，失败不抛出异常。"""
+def _save_seed_file(content: bytes) -> Path:
+    if not content or len(content) > _MAX_SEED_BYTES:
+        raise ValueError("认证服务器下发的 seed 文件为空或过大")
+    SEED_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = SEED_FILE.with_suffix(".tmp")
+    temporary.write_bytes(content)
+    temporary.replace(SEED_FILE)
+    return SEED_FILE
+
+
+def _send(session: Session, url: str, payload: dict[str, str]):
+    """默认 GET（与 Dr.COM 网关兼容）；显式开启时才改用 POST body。"""
+    if _use_post():
+        return session.post(url, data=payload, headers=get_headers(), timeout=15)
+    return session.get(url, params=payload, headers=get_headers(), timeout=15)
+
+
+def _perform_logout(session: Session, username: str, password: str) -> None:
+    payload = {
+        "callback": "dr1004",
+        "DDDDD": username,
+        "upass": password,
+        "0MKKey": "123456",
+    }
     try:
-        params = {
-            "callback": "dr1004",
-            "DDDDD": username,
-            "upass": password,
-            "0MKKey": "123456",
-        }
-        resp = session.get(
-            get_logout_url(), params=params, headers=get_headers(), timeout=5
-        )
-        logger.debug("登出响应: %s", resp.text[:200])
+        response = _send(session, get_logout_url(), payload)
+        logger.debug("登出响应: %s", _redact(response.text[:200], password))
     except Exception:
-        pass
+        logger.debug("登出失败（忽略）", exc_info=True)
 
 
-def _do_login(username: str, password: str, result: Queue) -> None:
-    """在独立线程中执行完整登录流程。
-
-    流程：
-      1. 创建 Session
-      2. 登出旧会话（静默）
-      3. 提取动态表单参数
-      4. 提交登录请求
-      5. 解析响应并写入登录日志
-    """
-    t_start = time.monotonic()
+def _do_login(username: str, password: str) -> tuple[str, str]:
+    started = time.monotonic()
     gateway = get_gateway()
     local_ip = get_local_ip(gateway)
-
+    session = Session()
+    session.headers.update(get_headers())
     try:
-        session = requests.Session()
-        session.headers.update(get_headers())
-
-        _perform_logout(username, password, session)
-
+        _perform_logout(session, username, password)
         dynamic = _fetch_dynamic_params(session)
-
-        time.sleep(1)
-
-        logger.debug("本机 IP: %s, 网关: %s", local_ip, gateway)
         payload = _build_login_payload(username, password, dynamic, local_ip)
+        response = _send(session, get_login_api_url(), payload)
 
-        resp = session.get(
-            get_login_api_url(), params=payload, headers=get_headers(), timeout=15
-        )
-        content_type = resp.headers.get("content-type", "")
-
-        elapsed = time.monotonic() - t_start
-
+        content_type = response.headers.get("content-type", "")
         if "octet-stream" in content_type or "attachment" in content_type:
-            seed_path = _save_seed_file(resp.content)
-            _write_login_log(username, local_ip, gateway, True, "seed", str(seed_path), elapsed)
-            result.put(("seed", str(seed_path)))
-            return
-
-        resp.encoding = "utf-8"
-        status, detail = _parse_login_response(resp.text)
-        success = status in ("ok",)
-
-        _write_login_log(username, local_ip, gateway, success, status, detail, elapsed)
-
-        if success:
-            result.put(("ok", ""))
+            path = _save_seed_file(response.content)
+            status, detail = "seed", str(path)
         else:
-            result.put(("fail", detail))
-
-    except KeyboardInterrupt:
-        result.put(("cancel", ""))
-    except requests.ConnectionError:
-        elapsed = time.monotonic() - t_start
-        _write_login_log(username, local_ip, gateway, False, "error", "无法连接认证服务器", elapsed)
-        result.put(("error", "无法连接认证服务器，请确认已接入校园网"))
+            response.encoding = "utf-8"
+            status, detail = _parse_login_response(response.text)
+    except (urllib.error.URLError, OSError):
+        status, detail = "error", "无法连接认证服务器，请确认已接入校园网"
     except Exception as exc:
-        elapsed = time.monotonic() - t_start
-        _write_login_log(username, local_ip, gateway, False, "error", str(exc), elapsed)
-        result.put(("error", str(exc)))
+        status, detail = "error", _redact(str(exc), password)
+    finally:
+        session.close()
 
-
-# ---------------------------------------------------------------------------
-# 公开 API
-# ---------------------------------------------------------------------------
+    elapsed = time.monotonic() - started
+    _write_login_log(
+        username,
+        local_ip,
+        gateway,
+        status in ("ok", "seed"),
+        status,
+        detail,
+        elapsed,
+        password,
+    )
+    return status, detail
 
 
 def login(username: str, password: str) -> tuple[bool, str]:
-    """执行一次登录认证。
-
-    Args:
-        username: 学号 / 上网账号
-        password: 明文密码（仅用于本次请求，不会落盘）
-
-    Returns:
-        (success, message) —— success 为 True 表示登录成功，
-        message 为空字符串或 seed 文件路径。
-    """
-    queue: Queue = Queue()
-    thread = threading.Thread(
-        target=_do_login, args=(username, password, queue), daemon=True
-    )
-    thread.start()
-
-    dots = 0
-    while thread.is_alive():
-        time.sleep(0.4)
-        dots += 1
-        print(f"\r  等待校园网下发文件 {'.' * (dots % 4):<4}", end="", flush=True)
-
-    thread.join()
-    print()
-
-    if queue.empty():
-        return False, "登录线程异常退出"
-
-    status, info = queue.get()
-    return status in ("ok", "seed"), info
+    """执行一次登录，返回 ``(是否成功, 说明或 seed 路径)``。"""
+    if not username or not password:
+        return False, "账号和密码不能为空"
+    status, detail = _do_login(username, password)
+    return status in ("ok", "seed"), detail

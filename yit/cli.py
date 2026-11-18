@@ -8,70 +8,58 @@ import logging
 import sys
 from pathlib import Path
 
-from . import daemon_loop, get_gateway, load_credentials, login
+from . import banner, console
+from .config import get_gateway, load_credentials
+from .daemon import daemon_loop
+from .login import login
 
 LOG_DIR = Path.home() / ".yitwifi"
 
 
 def setup_logging(debug: bool) -> None:
-    """配置日志输出。
-
-    调试模式下将日志输出到控制台；非调试模式仅保留 INFO 以上日志到文件。
-    """
-    root_logger = logging.getLogger()
-    root_logger.setLevel(logging.DEBUG)
-
-    for handler in list(root_logger.handlers):
-        root_logger.removeHandler(handler)
+    """调试日志输出到控制台；常规日志只写文件。"""
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
         handler.close()
 
     formatter = logging.Formatter(
         "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
-
-    console = logging.StreamHandler()
-    console.setLevel(logging.DEBUG if debug else logging.INFO)
-    console.setFormatter(formatter)
-    root_logger.addHandler(console)
+    stream_handler = logging.StreamHandler()
+    stream_handler.setLevel(logging.DEBUG if debug else logging.INFO)
+    stream_handler.setFormatter(formatter)
+    root.addHandler(stream_handler)
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     file_handler = logging.FileHandler(LOG_DIR / "app.log", encoding="utf-8")
     file_handler.setLevel(logging.INFO)
     file_handler.setFormatter(formatter)
-    root_logger.addHandler(file_handler)
+    root.addHandler(file_handler)
 
 
 def prompt_credentials(cli_user: str | None, cli_pass: str | None) -> tuple[str, str]:
-    """从命令行、环境变量和 .env 中按优先级读取账号密码。"""
-    username = cli_user
-    password = cli_pass
-
-    if not username or not password:
-        env_user, env_pass = load_credentials()
-        username = username or env_user
-        password = password or env_pass
-
+    """按命令行 > 环境变量 > .env > 交互输入读取凭证。"""
+    env_user, env_pass = load_credentials()
+    username = cli_user or env_user
+    password = cli_pass or env_pass
     if not username:
         username = input("账号: ").strip()
     if not password:
         password = getpass.getpass("密码: ")
-
     return username or "", password or ""
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """创建程序参数解析器。"""
     parser = argparse.ArgumentParser(
         description="YIT 校园网自动登录 (Dr.COM) —— 开源社",
     )
     parser.add_argument("-u", "--username", help="登录账号")
-    parser.add_argument("-p", "--password", help="登录密码")
+    parser.add_argument("-p", "--password", help="登录密码（建议使用环境变量）")
     parser.add_argument(
-        "-d",
-        "--daemon",
-        action="store_true",
-        help="守护模式，断线自动重连",
+        "-d", "--daemon", action="store_true", help="守护模式，断线自动重连"
     )
     parser.add_argument(
         "-i",
@@ -85,13 +73,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    """程序主入口。返回 0 表示成功，非 0 表示失败。"""
+    console.setup()
     parser = build_parser()
     args, _ = parser.parse_known_args()
-
     setup_logging(args.debug)
-    username, password = prompt_credentials(args.username, args.password)
 
+    if args.password:
+        logging.getLogger(__name__).warning(
+            "命令行传递密码会暴露在进程列表中，建议改用 YIT_PASSWORD 或 .env"
+        )
+
+    username, password = prompt_credentials(args.username, args.password)
     if not username or not password:
         print("[✗] 账号和密码不能为空")
         return 1
@@ -100,18 +92,14 @@ def main() -> int:
         daemon_loop(username, password, args.interval)
         return 0
 
-    print("=" * 44)
-    print("   YIT 校园网自动登录 —— 开源社")
-    print("=" * 44)
-    print(f"   网关: {get_gateway()}")
-
-    ok, msg = login(username, password)
+    banner.print_banner([f"  网关: {get_gateway()}"])
+    with console.spinner():
+        ok, message = login(username, password)
     if ok:
-        detail = f"seed 文件 → {msg}" if msg else ""
-        print(f"  [✓] 登录成功! {detail}")
+        detail = f"seed 文件 → {message}" if message else ""
+        print(f"  [{console.mark(True)}] 登录成功! {detail}")
         return 0
-
-    print(f"  [✗] {msg}")
+    print(f"  [{console.mark(False)}] {message}")
     return 1
 
 

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yitwifi"
+version = "0.2.0"
+description = "YIT 校园网 (Dr.COM) 自动登录工具"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "开源社 (Kaiyuanshe)" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+  "pyinstaller>=6.0",
+  "pytest>=8.0",
+]
+
+[project.scripts]
+yitwifi = "yit.cli:main"
+
+[tool.setuptools]
+packages = ["yit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

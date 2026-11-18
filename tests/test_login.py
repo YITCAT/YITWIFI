@@ -1,0 +1,113 @@
+import importlib
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+auth = importlib.import_module("yit.login")
+
+
+class FormParamsTest(unittest.TestCase):
+    def test_standard_and_reversed_attribute_order(self):
+        html = """
+        <input type="hidden" name="rcn" value="abc">
+        <input value="xyz" name="program_index">
+        <INPUT NAME="JSVERSION" VALUE="V9">
+        """
+        self.assertEqual(
+            auth._extract_form_params(html),
+            {"rcn": "abc", "program_index": "xyz", "jsVersion": "V9"},
+        )
+
+    def test_multiline_no_cross_tag_bleed_and_unknown_ignored(self):
+        html = '<input\n name="v"\n value="one">\n<input name="other" value="two">'
+        params = auth._extract_form_params(html)
+        self.assertEqual(params, {"v": "one"})
+
+    def test_empty_and_malformed(self):
+        self.assertEqual(auth._extract_form_params(""), {})
+        self.assertEqual(auth._extract_form_params("<input name='rcn' value=''>"), {"rcn": ""})
+
+
+class ResponseTest(unittest.TestCase):
+    def test_parse_jsonp_and_raw_json(self):
+        self.assertEqual(auth._parse_jsonp('dr1005({"result":1});'), {"result": 1})
+        self.assertEqual(auth._parse_jsonp('{"result":1}'), {"result": 1})
+        self.assertIsNone(auth._parse_jsonp("[1,2]"))
+        self.assertIsNone(auth._parse_jsonp("garbage"))
+
+    def test_success_variants(self):
+        for body in (
+            'dr1005({"result":1})',
+            'dr1005({"result":"1"})',
+            'dr1005({"error":"ok"})',
+            '{"clientip":"10.1.2.3"}',
+            '{"result":1}',
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(auth._parse_login_response(body)[0], "ok")
+
+    def test_failure_variants(self):
+        self.assertEqual(auth._parse_login_response("")[0], "fail")
+        self.assertEqual(auth._parse_login_response("dr1005({\"result\":0,\"msg\":2})")[1], "账号或密码错误")
+        self.assertEqual(auth._parse_login_response("dr1005({\"result\":0,\"msg\":\"inuse\"})")[1], "账号已在其他地方登录")
+        self.assertEqual(auth._parse_login_response("dr1005({\"result\":0,\"msga\":\"欠费\"})")[1], "欠费")
+        self.assertTrue(auth._parse_login_response("nonsense")[1])
+        self.assertIn("网页", auth._parse_login_response("<!DOCTYPE html><html></html>")[1])
+
+
+class RequestTest(unittest.TestCase):
+    def setUp(self):
+        self.session = mock.Mock()
+        self.payload = {"upass": "secret", "DDDDD": "user"}
+
+    def test_get_is_default_for_drcom_gateway(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            auth._send(self.session, "http://gw/drcom/login", self.payload)
+        self.session.get.assert_called_once()
+        self.assertEqual(self.session.get.call_args.kwargs["params"], self.payload)
+        self.session.post.assert_not_called()
+
+    def test_post_opt_in(self):
+        with mock.patch.dict(os.environ, {"YIT_POST_LOGIN": "1"}, clear=True):
+            auth._send(self.session, "http://gw/drcom/login", self.payload)
+        self.session.post.assert_called_once()
+        self.assertEqual(self.session.post.call_args.kwargs["data"], self.payload)
+
+    def test_redaction(self):
+        self.assertNotIn("secret", auth._redact("upass=secret&x=1", "secret"))
+        self.assertNotIn("secret", auth._redact("reason secret leaked", "secret"))
+
+
+class StorageAndApiTest(unittest.TestCase):
+    def test_seed_file_atomic_and_size_limited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(auth, "SEED_DIR", Path(directory)), mock.patch.object(
+                auth, "SEED_FILE", Path(directory) / "seed"
+            ):
+                path = auth._save_seed_file(b"seed-data")
+                self.assertEqual(path.read_bytes(), b"seed-data")
+                with self.assertRaises(ValueError):
+                    auth._save_seed_file(b"")
+
+    def test_login_api(self):
+        with mock.patch.object(auth, "_do_login", return_value=("ok", "")):
+            self.assertEqual(auth.login("u", "p"), (True, ""))
+        with mock.patch.object(auth, "_do_login", return_value=("fail", "bad")):
+            self.assertEqual(auth.login("u", "p"), (False, "bad"))
+        self.assertEqual(auth.login("", "p"), (False, "账号和密码不能为空"))
+
+    def test_log_never_contains_password(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(auth, "SEED_DIR", Path(directory)), mock.patch.object(
+                auth, "LOG_FILE", Path(directory) / "login.log"
+            ):
+                auth._write_login_log("12345678", "10.0.0.2", "gw", False, "fail", "pwd=secret", 0.1, "secret")
+                content = auth.LOG_FILE.read_text(encoding="utf-8")
+                self.assertNotIn("secret", content)
+                self.assertIn("12****78", content)
+
+
+if __name__ == "__main__":
+    unittest.main()
