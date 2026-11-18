@@ -29,6 +29,8 @@ Thumbs.db
 
 # 日志（可能含密码）
 *.log
+log/
+logs/
 
 # 测试与工具缓存
 .pytest_cache/
