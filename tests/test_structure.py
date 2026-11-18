@@ -54,26 +54,19 @@ class StructureTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("[dry-run]", result.stdout)
-        self.assertIn("zipapp", result.stdout)
+        self.assertIn("--onedir", result.stdout)
+        self.assertIn("yit.http", result.stdout)
 
-    def test_pyinstaller_dry_run_shows_command(self):
+    def test_mode_option_removed(self):
         result = subprocess.run(
-            [
-                sys.executable,
-                "build.py",
-                "--dry-run",
-                "--mode",
-                "pyinstaller",
-                "--no-log-file",
-            ],
+            [sys.executable, "build.py", "--mode", "zipapp", "--no-log-file"],
             cwd=ROOT,
             capture_output=True,
             text=True,
             timeout=30,
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--onedir", result.stdout)
-        self.assertIn("yit.banner", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--mode", result.stderr)
 
 
 if __name__ == "__main__":

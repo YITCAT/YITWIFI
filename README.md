@@ -89,29 +89,28 @@ python build.py --clean            # 兼容旧命令
 
 ## 分发
 
-构建工具跨平台（Windows / macOS / Linux），参数明确，带时间戳日志、进度提示与
-非零错误码。默认用标准库 `zipapp`，无需第三方库：
+`build.py` 用 PyInstaller 构建原生可执行文件，跨平台（Windows / macOS / Linux），
+带明确参数、时间戳日志、进度提示与非零错误码：
 
 ```bash
-python build.py                                   # 生成 dist/yitwifi/ + yitwifi.pyz
-python build.py --target both                     # 额外生成 zip / tar.gz 归档包
-python build.py --mode pyinstaller --target both  # 可选：生成原生 exe
-python build.py --dry-run --log-level DEBUG       # 只打印计划，不写文件
-python build.py --clean                           # 仅清理旧产物
+pip install -e ".[dev]"          # 首次构建前安装 PyInstaller
+python build.py                  # 生成 dist/yitwifi/（内含可执行文件）
+python build.py --target both    # 额外生成 zip / tar.gz 归档包
+python build.py --dry-run        # 只打印计划，不写文件
+python build.py --clean          # 仅清理旧产物
 ```
 
 - `--output DIR` 指定输出根目录；`--name NAME` 指定产物名；`--log-file PATH` 指定日志。
-- 分发目录含 `yitwifi.pyz`、启动脚本（`run.cmd` / `run.sh`）、`INSTALL.txt`、
-  `README.md`、`.env.example`；**不含真实 `.env`**。
-- 使用者把 `.env.example` 复制为 `.env` 并填入账号，运行 `run.cmd` / `run.sh`，
-  或任意平台直接 `python yitwifi.pyz`。
-- PyInstaller 属于可选构建工具，非运行时依赖；其产物无签名可能触发杀软误报，
+- 分发目录含可执行文件、动态库、`INSTALL.txt`、`README.md`、`.env.example`；
+  **不含真实 `.env`**。Windows 为 `yitwifi.exe`，macOS / Linux 为 `yitwifi`。
+- 使用者把 `.env.example` 复制为 `.env` 并填入账号，运行可执行文件即可，无需 Python。
+- PyInstaller 只是构建工具，不是运行时依赖；产物无签名可能触发杀软误报，
   把整个目录加入排除项即可。
 
 ## 依赖
 
-- Python 3.9+；运行时**零第三方依赖**，HTTP、日志、归档全部使用标准库
-- 构建可选：`pyinstaller>=6.0`（生成原生 exe）；默认 zipapp 后端不需要它
+- Python 3.9+；运行时**零第三方依赖**，HTTP 等全部使用标准库
+- 构建依赖：`pyinstaller>=6.0`（仅构建时使用，不进入运行时）
 - 测试可选：`pytest>=8.0`；内置 `unittest` 也可直接运行
 
 全部依赖声明集中在 `pyproject.toml`。
