@@ -12,6 +12,7 @@ from . import banner, console
 from .config import get_gateway, load_credentials
 from .daemon import daemon_loop
 from .login import login
+from .network import check_internet
 
 LOG_DIR = Path.home() / ".yitwifi"
 
@@ -92,7 +93,15 @@ def main() -> int:
         daemon_loop(username, password, args.interval)
         return 0
 
-    banner.print_banner([f"  网关: {get_gateway()}"])
+    gateway = get_gateway()
+    banner.print_banner([f"  网关: {gateway}"])
+
+    # 已登录时外网可直接访问，此时不要再次发起认证：登录流程会先发
+    # 登出请求再重新认证，容易把当前会话踢掉并误报「无法连接认证服务器」。
+    if check_internet(gateway):
+        print(f"  [{console.mark(True)}] 已连接校园网，无需重复登录")
+        return 0
+
     with console.spinner():
         ok, message = login(username, password)
     if ok:

@@ -56,6 +56,17 @@ class ResponseTest(unittest.TestCase):
         self.assertTrue(auth._parse_login_response("nonsense")[1])
         self.assertIn("网页", auth._parse_login_response("<!DOCTYPE html><html></html>")[1])
 
+    def test_already_online_is_treated_as_success(self):
+        # 网关在「本机 IP 已认证在线」时返回 clientip online，不能当失败，
+        # 否则守护模式会反复登出重登、把在线会话踢掉。
+        for body in (
+            'dr1005({"result":0,"msga":"clientip online"})',
+            'dr1005({"result":0,"msg":"clientip online"})',
+            'dr1005({"result":0,"error":"online"})',
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(auth._parse_login_response(body)[0], "ok")
+
 
 class RequestTest(unittest.TestCase):
     def setUp(self):

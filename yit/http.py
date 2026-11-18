@@ -31,7 +31,10 @@ class Session:
     def __init__(self) -> None:
         self.headers: dict[str, str] = {}
         self._opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+            # 校园网认证请求必须直连网关：系统代理/Clash/VPN 会拦截到
+            # 10.10.10.5 的流量，导致登录卡住或失败。显式禁用全部代理。
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
         )
 
     def _request(

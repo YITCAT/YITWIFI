@@ -54,7 +54,7 @@ class StructureTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("[dry-run]", result.stdout)
-        self.assertIn("--onedir", result.stdout)
+        self.assertIn("--onefile", result.stdout)
         self.assertIn("yit.http", result.stdout)
 
     def test_mode_option_removed(self):

@@ -42,6 +42,10 @@ DRCOM_ERRORS = {
     "inuse": "账号已在其他地方登录",
 }
 
+# 网关在「本机 IP 已认证在线」时返回这类提示；对用户而言登录目标已达成，
+# 必须当作成功，否则守护模式会反复登出重登，把在线会话踢掉。
+_ONLINE_MARKERS = ("online", "已在线", "已经在线", "is online")
+
 FORM_KEYS = ("rcn", "program_index", "page_index", "jsVersion", "v", "v4ip")
 _FORM_KEY_LOOKUP = {key.lower(): key for key in FORM_KEYS}
 
@@ -175,6 +179,12 @@ def _resolve_error(data: dict) -> str:
     return DRCOM_ERRORS.get(code, f"未知错误 (code={code})" if code else "登录失败")
 
 
+def _is_online_message(text: str) -> bool:
+    """是否为「本机已在线」类提示（等价于登录成功）。"""
+    lowered = str(text or "").lower()
+    return any(marker in lowered for marker in _ONLINE_MARKERS)
+
+
 def _parse_login_response(body: str) -> tuple[str, str]:
     """返回 (ok|fail, detail)。"""
     if not body or not body.strip():
@@ -193,10 +203,17 @@ def _parse_login_response(body: str) -> tuple[str, str]:
             return "ok", ""
         if data.get("clientip") and error in ("", "ok"):
             return "ok", ""
+        # 网关在 IP 已认证在线时返回 clientip online/msga 提示，视为成功。
+        if _is_online_message(data.get("msga")) or _is_online_message(
+            data.get("msg")
+        ) or _is_online_message(error):
+            return "ok", ""
         return "fail", _resolve_error(data)
 
     compact = body.replace(" ", "")
     if '"error":"ok"' in compact or '"result":1' in compact or '"result":"1"' in compact:
+        return "ok", ""
+    if _is_online_message(body):
         return "ok", ""
     match = re.search(r'"error"\s*:\s*"([^"]+)"', body)
     return "fail", match.group(1) if match else _redact(body[:200], "")

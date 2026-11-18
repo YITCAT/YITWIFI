@@ -1,6 +1,8 @@
 import http.server
+import os
 import threading
 import unittest
+from unittest import mock
 from urllib.parse import parse_qs
 
 from yit.http import Session
@@ -83,6 +85,20 @@ class HttpSessionTest(unittest.TestCase):
         try:
             response = session.get(f"{self.base}/check")
             self.assertEqual(response.status if hasattr(response, "status") else 200, 200)
+        finally:
+            session.close()
+
+    def test_proxy_is_disabled_for_direct_gateway_access(self):
+        # Clash/VPN 的全局代理会拦截到校园网关的请求；会话必须直连。
+        # 即使环境里配置了代理，会话也必须直连本地网关地址而非走代理。
+        session = Session()
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {"http_proxy": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:1"},
+            ):
+                response = session.get(f"{self.base}/get", params={"q": "direct"})
+            self.assertEqual(response.text, "direct")
         finally:
             session.close()
 
