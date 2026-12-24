@@ -13,6 +13,7 @@ import os
 import re
 import time
 import urllib.error
+from typing import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -46,6 +47,20 @@ DRCOM_ERRORS = {
 # 必须当作成功，否则守护模式会反复登出重登，把在线会话踢掉。
 _ONLINE_MARKERS = ("online", "已在线", "已经在线", "is online")
 
+# 网关在认证会话尚未完全释放/建立时返回这类瞬时错误（实测多次运行后就能成功）。
+# 只需稍等重试，通常第二次认证即可通过，不应让用户反复手动运行程序。
+_TRANSIENT_MARKERS = (
+    "inuse",
+    "login again",
+    "userid error2",
+    "limit exc",
+    "checking lm",
+    "server busy",
+    "服务器繁忙",
+    "网关返回了网页",
+    "服务器返回空响应",
+)
+
 FORM_KEYS = ("rcn", "program_index", "page_index", "jsVersion", "v", "v4ip")
 _FORM_KEY_LOOKUP = {key.lower(): key for key in FORM_KEYS}
 
@@ -56,6 +71,10 @@ _ATTR_RE = re.compile(
 )
 _JSONP_RE = re.compile(r"^[A-Za-z_$][\w.$]*\s*\((.*)\)\s*$", re.DOTALL)
 _MAX_SEED_BYTES = 1024 * 1024
+
+# 认证服务器对同一账号短时间重复认证有节流，重试之间留一点间隔。
+MAX_LOGIN_ATTEMPTS = 5
+RETRY_DELAY = 0.8
 
 
 def _use_post() -> bool:
@@ -185,6 +204,16 @@ def _is_online_message(text: str) -> bool:
     return any(marker in lowered for marker in _ONLINE_MARKERS)
 
 
+def _is_transient_failure(status: str, detail: str) -> bool:
+    """是否为网关会话尚未就绪导致的瞬时失败（值得重试）。"""
+    if status == "error":
+        return True
+    if status != "fail":
+        return False
+    lowered = str(detail or "").lower()
+    return any(marker in lowered for marker in _TRANSIENT_MARKERS)
+
+
 def _parse_login_response(body: str) -> tuple[str, str]:
     """返回 (ok|fail, detail)。"""
     if not body or not body.strip():
@@ -250,14 +279,17 @@ def _perform_logout(session: Session, username: str, password: str) -> None:
         logger.debug("登出失败（忽略）", exc_info=True)
 
 
-def _do_login(username: str, password: str) -> tuple[str, str]:
+def _do_login(
+    username: str, password: str, *, logout: bool = True
+) -> tuple[str, str]:
     started = time.monotonic()
     gateway = get_gateway()
     local_ip = get_local_ip(gateway)
     session = Session()
     session.headers.update(get_headers())
     try:
-        _perform_logout(session, username, password)
+        if logout:
+            _perform_logout(session, username, password)
         dynamic = _fetch_dynamic_params(session)
         payload = _build_login_payload(username, password, dynamic, local_ip)
         response = _send(session, get_login_api_url(), payload)
@@ -290,9 +322,35 @@ def _do_login(username: str, password: str) -> tuple[str, str]:
     return status, detail
 
 
+def _attempt_login(
+    username: str,
+    password: str,
+    *,
+    logout: bool = True,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[str, str]:
+    """执行一次完整尝试，并对瞬时失败做退避重试。
+
+    首次尝试先登出旧会话（设备切换场景）；若随后收到 ``inuse, login again``
+    等会话尚未释放的提示，说明旧会话正在退出，稍等后重试即可，无需用户手动重复运行。
+    """
+    attempts = max(1, int(MAX_LOGIN_ATTEMPTS))
+    last_status, last_detail = "error", "登录失败"
+    for attempt in range(attempts):
+        # 首次先登出旧会话（设备切换）；重试时不再登出，避免把刚建立的会话踢掉。
+        status, detail = _do_login(username, password, logout=logout and attempt == 0)
+        if status in ("ok", "seed") or not _is_transient_failure(status, detail):
+            return status, detail
+        last_status, last_detail = status, detail
+        logger.debug("登录瞬时失败（第 %d/%d 次）: %s", attempt + 1, attempts, detail)
+        if attempt + 1 < attempts:
+            sleep(RETRY_DELAY)
+    return last_status, last_detail
+
+
 def login(username: str, password: str) -> tuple[bool, str]:
     """执行一次登录，返回 ``(是否成功, 说明或 seed 路径)``。"""
     if not username or not password:
         return False, "账号和密码不能为空"
-    status, detail = _do_login(username, password)
+    status, detail = _attempt_login(username, password)
     return status in ("ok", "seed"), detail
