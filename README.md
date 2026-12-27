@@ -81,4 +81,4 @@ python build.py             # 出 dist/yitwifi.exe
 python -m unittest discover -s tests -v
 ```
 
-63 个测试，跑完 `OK` 就没问题。
+68 个测试，跑完 `OK` 就没问题。
